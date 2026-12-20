@@ -195,6 +195,31 @@ class MockRequest(object):
         pass
 
 
+class CapturingRequest(MockRequest):
+    """A :class:`MockRequest` that also records everything the handler sends back."""
+
+    def __init__(self, request):
+        super(CapturingRequest, self).__init__(request)
+        self.sent = b''
+
+    def sendall(self, data, *args, **kwargs):
+        self.sent += bytes(data)
+
+
+def send_request(request, config=None):
+    """Run *request* through :class:`RestApiHandler` and return the raw response bytes."""
+    holder = {}
+    real = CapturingRequest
+
+    def factory(req):
+        holder['r'] = real(req)
+        return holder['r']
+
+    with patch(__name__ + '.MockRequest', factory):
+        MockRestApiServer(RestApiHandler, request, config)
+    return holder['r'].sent
+
+
 class MockRestApiServer(RestApiServer):
 
     def __init__(self, Handler, request, config=None):
@@ -497,6 +522,34 @@ class TestRestApiHandler(unittest.TestCase):
         MockRestApiServer(RestApiHandler, request)
         mock_dcs.get_cluster.return_value.config = None
         MockRestApiServer(RestApiHandler, request)
+
+    def test_response_headers(self):
+        out = send_request('PUT /config HTTP/1.0\nContent-Length: 2\n\n{}')  # 401
+        self.assertTrue(out.startswith(b'HTTP/1.0 401'))
+        self.assertIn(b'Content-Type: text/plain; charset=utf-8', out)
+        self.assertEqual(out.count(b'X-Content-Type-Options: nosniff'), 1)
+        out = send_request('GET /config HTTP/1.0')
+        self.assertEqual(out.count(b'X-Content-Type-Options: nosniff'), 1)
+
+        config = {'listen': '127.0.0.1:8008', 'auth': 'test:test',
+                  'http_extra_headers': {'x-content-type-options': 'other'}}
+        out = send_request('GET /config HTTP/1.0', config)
+        self.assertEqual(out.lower().count(b'x-content-type-options'), 1)
+        self.assertNotIn(b'nosniff', out)
+        self.assertNotIn(b'X-Content-Type-Options', send_request('OPTIONS / HTTP/1.0'))  # status-only reply
+
+    @patch.object(MockPatroni, 'dcs')
+    def test_log_escaping(self, mock_dcs):
+        body = json.dumps({'leader': 'a\nFAKE LOG LINE', 'candidate': 'b\x1b[31m'})
+        request = 'POST /failover HTTP/1.0' + self._authorization + '\nContent-Length: '
+        request += str(len(body)) + '\n\n' + body
+        with self.assertLogs('patroni.api', level='DEBUG') as logs:
+            MockRestApiServer(RestApiHandler, request)
+        messages = [r.getMessage() for r in logs.records]
+        self.assertTrue(any('a\\x0aFAKE LOG LINE' in m for m in messages))
+        for message in messages:
+            self.assertNotIn('\n', message)
+            self.assertNotIn('\x1b', message)
 
     @patch.object(MockPatroni, 'dcs')
     def test_do_PUT_config(self, mock_dcs):
